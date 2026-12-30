@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Local Git branch guard. Uses only Python standard library and Git."""
 import argparse
-import fcntl
+from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
+import time
+
+WINDOWS = os.name == 'nt'
+if WINDOWS:
+    import msvcrt
+else:
+    import fcntl
 
 SCRIPT = Path(__file__).resolve()
 ROOT = Path(os.environ.get('GIT_GUARD_RULES_ROOT', str(SCRIPT.parent))).expanduser().resolve()
@@ -26,6 +35,9 @@ TRUSTED_IDES = (IDEA_EXECUTABLE, WEBSTORM_EXECUTABLE, OPENIDEA_EXECUTABLE)
 
 
 def process_parent(pid):
+    # IDE exemptions are macOS-specific; Windows always runs the checks.
+    if WINDOWS:
+        return None
     result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'ppid=', '-o', 'comm='],
                             text=True, capture_output=True, timeout=2)
     if result.returncode:
@@ -34,6 +46,60 @@ def process_parent(pid):
     if len(parts) != 2 or not parts[0].isdigit():
         return None
     return int(parts[0]), parts[1]
+
+
+@contextmanager
+def operation_lock(path):
+    """Serialize worktree operations with the platform's native file lock."""
+    with path.open('a+b') as lock:
+        if WINDOWS:
+            # Lock byte 0, including on an empty file. Hooks never take this lock.
+            # LK_LOCK gives up after 10 attempts, so retry nonblocking acquisition
+            # explicitly: a competing fetch/push can take longer than that.
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    time.sleep(0.05)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if WINDOWS:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def windows_shell(repo):
+    """Find the shell shipped with the Git installation actually in use."""
+    locations = [Path(out(repo, '--exec-path'))]
+    executable = shutil.which('git')
+    if executable:
+        locations.append(Path(executable).resolve().parent)
+    for location in locations:
+        for root in (location, *location.parents):
+            for relative in ('bin/sh.exe', 'usr/bin/sh.exe'):
+                candidate = root / relative
+                if candidate.is_file():
+                    return str(candidate)
+    raise Rejected('未找到 Git for Windows 自带的 sh.exe，请检查 Git 安装。')
+
+
+def run_previous_hook(repo, previous, args, data):
+    command = [str(previous.resolve()), *args]
+    if WINDOWS:
+        # Let Git's shell interpret the original shebang, just as Git does.
+        command = [windows_shell(repo), '-c', 'exec "$@"', 'git-branch-guard',
+                   previous.resolve().as_posix(), *args]
+    # Binary input avoids Windows newline translation in the hook protocol.
+    return subprocess.run(command, input=data.encode('utf-8'), cwd=repo)
 
 
 def from_idea_git(pid=None, reader=None):
@@ -77,6 +143,7 @@ class Rejected(Exception):
 
 def git(repo, *args, check=True, env=None, capture=True):
     result = subprocess.run(['git', '-C', str(repo), *args], text=True,
+                            encoding='utf-8', errors='replace',
                             capture_output=capture, env=env)
     if check and result.returncode:
         raise Rejected((result.stderr or result.stdout or 'Git 操作失败').strip())
@@ -103,14 +170,14 @@ def state_dir(repo):
 
 def load_state(repo):
     file = state_dir(repo) / 'branches.json'
-    return json.loads(file.read_text()) if file.exists() else {}
+    return json.loads(file.read_text(encoding='utf-8')) if file.exists() else {}
 
 
 def save_state(repo, state):
     directory = state_dir(repo)
     directory.mkdir(parents=True, exist_ok=True)
     temp = directory / ('state-' + secrets.token_hex(8))
-    temp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + '\n')
+    temp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + '\n', encoding='utf-8')
     os.replace(temp, directory / 'branches.json')
 
 
@@ -133,7 +200,7 @@ def read_rules(repo):
     paths = [ROOT / 'AGENTS.md', Path(out(repo, 'rev-parse', '--show-toplevel')) / 'AGENTS.md']
     for path in paths:
         if path.exists():
-            path.read_text()
+            path.read_text(encoding='utf-8')
 
 
 def base_branch(repo):
@@ -181,7 +248,7 @@ def make_intent(repo, op, refs):
     directory = state_dir(repo) / 'intents'
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / secrets.token_hex(24)
-    path.write_text(json.dumps({'op': op, 'refs': refs}))
+    path.write_text(json.dumps({'op': op, 'refs': refs}), encoding='utf-8')
     path.chmod(0o600)
     env = os.environ.copy()
     env['GIT_GUARD_INTENT'] = str(path)
@@ -195,7 +262,7 @@ def intent(repo):
     path = Path(value).resolve()
     if path.parent != (state_dir(repo) / 'intents').resolve() or not path.is_file():
         raise Rejected('无效的操作凭据。')
-    return json.loads(path.read_text())
+    return json.loads(path.read_text(encoding='utf-8'))
 
 
 def guarded(repo, op, refs, args):
@@ -286,7 +353,7 @@ def hook_main(repo, args):
     own_hook = Path(out(repo, 'rev-parse', '--git-path', 'hooks')) / name
     previous = own_hook.with_name(name + '.before-git-branch-guard')
     if previous.exists() and os.access(previous, os.X_OK):
-        result = subprocess.run([str(previous.resolve()), *args[1:]], input=data, text=True)
+        result = run_previous_hook(repo, previous, args[1:], data)
         if result.returncode:
             raise Rejected(f'原有 {name} hook 拒绝了操作。')
 
@@ -300,15 +367,17 @@ def install(repo):
     for name in ['reference-transaction', 'pre-push', 'pre-commit']:
         path = hooks / name
         backup = hooks / (name + '.before-git-branch-guard')
-        if path.exists() and MARKER not in path.read_text(errors='replace'):
+        if path.exists() and MARKER not in path.read_text(encoding='utf-8', errors='replace'):
             if backup.exists():
                 raise Rejected(f'已有 hook 备份 {backup}，停止覆盖。')
             shutil.copy2(path, backup)
-        # Python repr safely encodes paths without invoking a shell.
-        path.write_text('#!/usr/bin/env python3\n' + MARKER + '\n'
-                        'import os, sys\n'
-                        f'os.execv(sys.executable, [sys.executable, {str(SCRIPT)!r}, '
-                        f'"hook", {name!r}, *sys.argv[1:]])\n')
+        # Git for Windows provides /bin/sh. Pin the installing interpreter so
+        # python3 need not be on PATH; forward arguments and stdin unchanged.
+        interpreter = shlex.quote(Path(sys.executable).resolve().as_posix())
+        script = shlex.quote(SCRIPT.as_posix())
+        path.write_text('#!/bin/sh\n' + MARKER + '\n'
+                        f'exec {interpreter} -X utf8 {script} hook {shlex.quote(name)} "$@"\n',
+                        encoding='utf-8', newline='\n')
         path.chmod(0o755)
     print(f'已安装：{repo}（共享 worktree hooks）')
 
@@ -476,12 +545,14 @@ def main():
     directory = state_dir(repo)
     directory.mkdir(parents=True, exist_ok=True)
     # Serialize wrapper operations across all worktrees. Hooks only read state.
-    with (directory / 'operation.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with operation_lock(directory / 'operation.lock'):
         operate(repo, parsed.args)
 
 
 if __name__ == '__main__':
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     try:
         main()
     except (Rejected, OSError, ValueError) as exc:

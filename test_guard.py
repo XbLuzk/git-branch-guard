@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Integration tests using disposable repositories; no existing user repository is changed."""
+import errno
 import os
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 GUARD = Path(__file__).with_name('guard.py').resolve()
 SESSION_VARS = ('CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CLAUDECODE', 'CURSOR_TRACE_ID')
@@ -75,6 +79,118 @@ class OriginTests(unittest.TestCase):
                 with patch.object(guard_module, 'from_idea_git', return_value=is_idea):
                     self.assertEqual(guard_module.enforce_hooks(), not is_idea)
 
+    def test_windows_does_not_probe_unix_processes(self):
+        with patch.object(guard_module, 'WINDOWS', True), \
+                patch.object(guard_module.subprocess, 'run') as run:
+            self.assertIsNone(guard_module.process_parent(10))
+            run.assert_not_called()
+
+
+class LockTests(unittest.TestCase):
+    def test_competing_process_waits_until_lock_is_released(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = ('import sys; from pathlib import Path; '
+                    'sys.path.insert(0, sys.argv[1]); import guard; '
+                    'root = Path(sys.argv[2]); '
+                    '(root / "started").touch(); '
+                    'exec("with guard.operation_lock(root / \'lock\'):\\n '
+                    '(root / \'acquired\').touch()")')
+            with guard_module.operation_lock(root / 'lock'):
+                child = subprocess.Popen([sys.executable, '-c', code, str(GUARD.parent), str(root)],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (root / 'started').exists() and time.monotonic() < deadline:
+                        if child.poll() is not None:
+                            self.fail(child.communicate()[1].decode('utf-8', errors='replace'))
+                        time.sleep(0.05)
+                    self.assertTrue((root / 'started').exists())
+                    time.sleep(0.2)
+                    self.assertFalse((root / 'acquired').exists())
+                except BaseException:
+                    child.kill()
+                    child.communicate()
+                    raise
+            try:
+                _, stderr = child.communicate(timeout=10)
+                self.assertEqual(child.returncode, 0, stderr.decode('utf-8', errors='replace'))
+                self.assertTrue((root / 'acquired').exists())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+
+    def test_lock_released_when_operation_raises(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'lock'
+            with self.assertRaises(ValueError):
+                with guard_module.operation_lock(path):
+                    raise ValueError('failed operation')
+            with guard_module.operation_lock(path):
+                pass
+
+    def test_windows_lock_retries_contention_and_unlocks_after_failure(self):
+        api = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=0,
+                              locking=Mock(side_effect=[OSError(errno.EACCES, 'busy'), None, None]))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(guard_module, 'WINDOWS', True), \
+                patch.object(guard_module, 'msvcrt', api, create=True), \
+                patch.object(guard_module.time, 'sleep') as sleep:
+            with self.assertRaises(ValueError):
+                with guard_module.operation_lock(Path(directory) / 'lock'):
+                    raise ValueError('failed operation')
+            sleep.assert_called_once()
+            self.assertEqual([call.args[1:] for call in api.locking.call_args_list],
+                             [(1, 1), (1, 1), (0, 1)])
+
+    def test_windows_lock_propagates_other_errors(self):
+        api = SimpleNamespace(LK_NBLCK=1, locking=Mock(side_effect=OSError(errno.EBADF, 'bad fd')))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(guard_module, 'WINDOWS', True), \
+                patch.object(guard_module, 'msvcrt', api, create=True), \
+                patch.object(guard_module.time, 'sleep') as sleep:
+            with self.assertRaises(OSError):
+                with guard_module.operation_lock(Path(directory) / 'lock'):
+                    self.fail('operation must not run without its lock')
+            sleep.assert_not_called()
+
+
+class WindowsHookTests(unittest.TestCase):
+    def test_finds_shell_in_git_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'Git with spaces'
+            shell = root / 'usr/bin/sh.exe'
+            shell.parent.mkdir(parents=True)
+            shell.touch()
+            with patch.object(guard_module, 'out', return_value=str(root / 'mingw64/libexec/git-core')), \
+                    patch.object(guard_module.shutil, 'which', return_value=None):
+                self.assertEqual(guard_module.windows_shell(root), str(shell))
+
+    def test_missing_shell_is_rejected(self):
+        with patch.object(guard_module, 'out', return_value='/missing/git-core'), \
+                patch.object(guard_module.shutil, 'which', return_value=None), \
+                patch.object(Path, 'is_file', return_value=False):
+            with self.assertRaises(guard_module.Rejected):
+                guard_module.windows_shell(GUARD.parent)
+
+    def test_original_hook_preserves_special_arguments_and_stdin(self):
+        shell = guard_module.windows_shell(GUARD.parent) if os.name == 'nt' else shutil.which('sh')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            hook = root / "原 hook with spaces ' $.before-git-branch-guard"
+            hook.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > args\ncat > stdin\n',
+                            encoding='utf-8', newline='\n')
+            hook.chmod(0o755)
+            args = ['origin', "路径 with ' spaces $HOME", '--literal']
+            data = 'one two\nthree four\n'
+            with patch.object(guard_module, 'WINDOWS', True), \
+                    patch.object(guard_module, 'windows_shell', return_value=shell):
+                result = guard_module.run_previous_hook(root, hook, args, data)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual((root / 'args').read_text(encoding='utf-8').splitlines(), args)
+            self.assertEqual((root / 'stdin').read_bytes(), data.encode('utf-8'))
+
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
@@ -85,6 +201,7 @@ class GuardTests(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.git(self.root, 'init', '--bare', '--initial-branch=master', str(self.remote))
         self.git(self.root, 'clone', str(self.remote), str(self.repo))
+        self.git(self.repo, 'config', 'core.autocrlf', 'false')
         self.git(self.repo, 'config', 'user.name', 'guard-test')
         self.git(self.repo, 'config', 'user.email', 'guard-test@example.invalid')
         self.file('base', 'master')
@@ -106,20 +223,20 @@ class GuardTests(unittest.TestCase):
 
     def git(self, repo, *args, ok=True, **kwargs):
         kwargs.setdefault('env', dict(os.environ, CODEX_THREAD_ID='guard-integration-test'))
-        r = subprocess.run(['git', '-C', str(repo), *args], text=True, capture_output=True, **kwargs)
+        r = subprocess.run(['git', '-C', str(repo), *args], text=True, encoding='utf-8', capture_output=True, **kwargs)
         if ok:
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         return r
 
     def guard(self, *args, ok=True):
         r = subprocess.run([sys.executable, str(GUARD), '--repo', str(self.repo), *args],
-                           text=True, capture_output=True)
+                           text=True, encoding='utf-8', capture_output=True)
         if ok:
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         return r
 
     def file(self, name, text):
-        (self.repo / name).write_text(text)
+        (self.repo / name).write_text(text, encoding='utf-8')
 
     def create(self):
         self.guard('create', 'fix/safe')
@@ -135,6 +252,45 @@ class GuardTests(unittest.TestCase):
         self.create()
         self.assertEqual(self.git(self.repo, 'config', '--get', 'branch.fix/safe.merge', ok=False).returncode, 1)
         self.assertFalse((self.repo / 'unrelated').exists())
+
+    def test_unicode_paths_rules_and_pinned_hook_interpreter(self):
+        new_repo = self.root / "项目 with spaces ' $"
+        self.repo.rename(new_repo)
+        self.repo = new_repo
+        tools = self.root / "工具 with spaces ' $"
+        tools.mkdir()
+        script = tools / 'guard.py'
+        script.write_bytes(GUARD.read_bytes())
+        (self.repo / 'AGENTS.md').write_text('规则：使用守卫。\n', encoding='utf-8')
+        # Install from the relocated script; all subsequent Git hook invocations
+        # must successfully handle both Unicode and shell metacharacters.
+        result = subprocess.run([sys.executable, str(script), '--repo', str(self.repo), 'install'],
+                                text=True, encoding='utf-8', capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.guard('create', 'feat/中文')
+        self.guard('run', 'switch', 'feat/中文')
+        self.commit()
+        self.guard('check')
+        self.guard('run', 'push')
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'refs/heads/feat/中文').stdout,
+                         self.git(self.repo, 'rev-parse', 'HEAD').stdout)
+        for name in ('pre-commit', 'pre-push', 'reference-transaction'):
+            self.assertNotIn(b'\r', (self.repo / '.git/hooks' / name).read_bytes())
+
+    def test_original_push_hook_receives_arguments_and_stdin(self):
+        hook = self.repo / '.git/hooks/pre-push.before-git-branch-guard'
+        hook.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > .git/original-args\n'
+                        'cat > .git/original-stdin\n', encoding='utf-8', newline='\n')
+        hook.chmod(0o755)
+        self.create()
+        self.commit()
+        self.guard('run', 'push')
+        args = (self.repo / '.git/original-args').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(args, ['origin', self.git(self.repo, 'remote', 'get-url', '--push', 'origin').stdout.strip()])
+        line = (self.repo / '.git/original-stdin').read_text(encoding='utf-8').split()
+        self.assertEqual(line, ['refs/heads/fix/safe',
+                               self.git(self.repo, 'rev-parse', 'HEAD').stdout.strip(),
+                               'refs/heads/fix/safe', '0' * 40])
 
     def test_main_only_origin_creation_commit_and_push(self):
         self.git(self.remote, 'update-ref', 'refs/heads/main', self.master)
@@ -155,7 +311,7 @@ class GuardTests(unittest.TestCase):
         env = dict(os.environ, GIT_GUARD_WORKTREE_ROOT=str(self.root / 'allowed'))
         result = subprocess.run(
             [sys.executable, str(GUARD), '--repo', str(self.repo), 'worktree',
-             'fix/safe', str(destination)], env=env, text=True, capture_output=True)
+             'fix/safe', str(destination)], env=env, text=True, encoding='utf-8', capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual(self.git(destination, 'branch', '--show-current').stdout.strip(), 'fix/safe')
         self.assertNotEqual(self.git(destination, 'reset', '--hard', 'origin/test', ok=False).returncode, 0)
@@ -164,12 +320,18 @@ class GuardTests(unittest.TestCase):
         self.guard('create', 'fix/safe')
         allowed = self.root / 'allowed'
         allowed.mkdir()
-        (allowed / 'escape').symlink_to(self.root, target_is_directory=True)
+        try:
+            (allowed / 'escape').symlink_to(self.root, target_is_directory=True)
+        except OSError:
+            if os.name != 'nt':
+                raise
+            subprocess.run(['cmd', '/c', 'mklink', '/J', str(allowed / 'escape'),
+                            str(self.root)], check=True, capture_output=True)
         env = dict(os.environ, GIT_GUARD_WORKTREE_ROOT=str(allowed))
         for destination in (self.root / 'outside', allowed / 'escape' / 'outside'):
             result = subprocess.run(
                 [sys.executable, str(GUARD), '--repo', str(self.repo), 'worktree',
-                 'fix/safe', str(destination)], env=env, text=True, capture_output=True)
+                 'fix/safe', str(destination)], env=env, text=True, encoding='utf-8', capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(destination.exists())
 
@@ -214,12 +376,12 @@ class GuardTests(unittest.TestCase):
     def test_wrapper_still_enforces_without_ai_session(self):
         result = subprocess.run(
             [sys.executable, str(GUARD), '--repo', str(self.repo), 'create',
-             'feat/wrong', 'origin/test'], env=self.manual_env(), text=True, capture_output=True)
+             'feat/wrong', 'origin/test'], env=self.manual_env(), text=True, encoding='utf-8', capture_output=True)
         self.assertNotEqual(result.returncode, 0)
 
     def test_original_hook_still_runs_after_wrapper_checks(self):
         hook = self.repo / '.git/hooks/pre-commit.before-git-branch-guard'
-        hook.write_text('#!/bin/sh\necho original-hook-rejected >&2\nexit 1\n')
+        hook.write_text('#!/bin/sh\necho original-hook-rejected >&2\nexit 1\n', encoding='utf-8', newline='\n')
         hook.chmod(0o755)
         self.create()
         self.file('manual', 'change')
@@ -301,7 +463,7 @@ class GuardTests(unittest.TestCase):
     def test_existing_hook_preserved_and_install_idempotent(self):
         hook = self.repo / '.git/hooks/pre-commit'
         # Simulate an older hook in a fresh location, then install again.
-        hook.write_text('#!/bin/sh\necho invoked >> "$(git rev-parse --git-common-dir)/old-hook.log"\n')
+        hook.write_text('#!/bin/sh\necho invoked >> "$(git rev-parse --git-common-dir)/old-hook.log"\n', encoding='utf-8', newline='\n')
         hook.chmod(0o755)
         self.guard('install')
         self.guard('install')
