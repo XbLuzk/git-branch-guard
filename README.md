@@ -19,7 +19,7 @@ A dependency-free local Git guard for terminal and AI-assisted workflows. Enforc
 
 - Python **3.10+**，仅使用标准库，无须 `pip install`。
 - Git **2.36+**。使用 `reference-transaction` hook、`--path-format=absolute` 和 `worktree`。
-- macOS 或 Linux 等提供 `fcntl` 文件锁的 POSIX 系统。Windows 原生 Python 不支持；可在 WSL 内使用。
+- macOS、Linux 或 **Windows 原生 Python + Git for Windows**。Windows 可在 PowerShell、CMD 或 Git Bash 中调用，无须 WSL。
 - 目标仓库已有至少一个提交，已配置 `origin`，且存在本地 `origin/master` 或 `origin/main` 跟踪引用。
 
 ## 快速开始
@@ -56,6 +56,40 @@ python3 "$GUARD" --repo "$REPO" run push
 `run push` 会设置 `origin` 同名 upstream，不接受额外参数。创建前必须成功获取基线，网络失败会停止。只有 `main` 的仓库也适用；如果远端已删除 `master`，本地仍缓存 `origin/master`，先执行 `git fetch --prune origin` 清理，再创建。
 
 安装不改变分支、提交或 upstream，会写入共享 Git 目录中的 hooks 和状态目录。安装后，终端直接执行特征分支创建、提交或引用改写将被检查，日常操作请使用脚本入口。
+
+### Windows 快速开始（PowerShell）
+
+先安装 [Python 3.10+](https://www.python.org/downloads/windows/) 和 [Git for Windows](https://gitforwindows.org/)，确认 `py -3 --version` 与 `git --version` 可用。若未安装 Python Launcher，将下面的 `py -3` 换成可用的 `python` 或 Python 完整路径。
+
+```powershell
+git clone https://github.com/XbLuzk/git-branch-guard.git "$HOME\tools\git-branch-guard"
+$Guard = "$HOME\tools\git-branch-guard\guard.py"
+$Repo = "C:\projects\my-project"  # 换成已克隆的目标项目
+
+git -C "$Repo" status --short --branch
+git -C "$Repo" remote -v
+py -3 "$Guard" --repo "$Repo" install
+py -3 "$Guard" --repo "$Repo" create feat/example
+py -3 "$Guard" --repo "$Repo" run switch feat/example
+
+# 编辑代码并阅读 diff，然后逐文件暂存。
+git -C "$Repo" diff
+git -C "$Repo" add -- path/to/changed-file
+py -3 "$Guard" --repo "$Repo" check
+py -3 "$Guard" --repo "$Repo" run commit -m "feat: describe your change"
+py -3 "$Guard" --repo "$Repo" run push
+
+# 可选：指定 worktree 根目录。
+$env:GIT_GUARD_WORKTREE_ROOT = "$HOME\worktrees"
+py -3 "$Guard" --repo "$Repo" create fix/example
+py -3 "$Guard" --repo "$Repo" worktree fix/example "$HOME\worktrees\fix-example\my-project"
+```
+
+在 CMD 中可直接执行 `py -3 "C:\tools\git-branch-guard\guard.py" --repo "C:\projects\my-project" install` 等命令；在 Git Bash 中使用前面的 shell 示例，选择本机可用的 Python 命令即可。路径包含空格或中文时保持引号。
+
+Windows 使用标准库 `msvcrt` 文件锁，macOS / Linux 使用 `fcntl`。安装生成 LF 换行的 shell hook，固定调用安装时的 Python 可执行文件，并开启 UTF-8；无需为 hooks 单独配置 `python3` 命令。Git for Windows 自带的 shell 负责启动 hooks 和转交原有 hooks。
+
+从旧版本升级后，对每个受保护的仓库重新执行一次 `install`，以更新 hook 启动方式。原有基线登记、hook 备份保持可用。更换 Python 安装位置后也需重新安装 hooks。
 
 ## 常用命令
 
@@ -135,7 +169,7 @@ python3 /absolute/path/git-branch-guard/guard.py --repo <仓库或 worktree> <�
 - `/Applications/WebStorm.app/Contents/MacOS/webstorm`
 - `/Applications/OpenIDEA.app/Contents/MacOS/openidea`
 
-脚本沿父进程链检查：Git 到上述 IDE 之间只能有 Git 进程；出现 shell、Python、Node、终端，或查询失败，均继续执行检查。Linux 和其他安装路径默认受检。
+脚本沿父进程链检查：Git 到上述 IDE 之间只能有 Git 进程；出现 shell、Python、Node、终端，或查询失败，均继续执行检查。Windows、Linux 和其他安装路径默认受检，Windows IDE 操作同样使用守卫入口。
 
 检测到 `CODEX_THREAD_ID`、`CODEX_SESSION_ID`、`CLAUDECODE`、`CURSOR_TRACE_ID` 任一非空变量，或 `GIT_GUARD_INTENT` 操作凭据时，即使由 IDE 发起，也执行检查。原有 hooks 始终继续执行。IDE 识别依据是程序来源，插件直接调用 Git 也可能免检；它不用于认证人的身份。
 
@@ -156,7 +190,7 @@ git -C "$REPO" rev-parse --path-format=absolute --git-common-dir
 
 其中 `hooks/` 保存 hooks 和 `*.before-git-branch-guard` 原 hook 备份；`git-branch-guard/branches.json` 保存基线登记；`git-branch-guard/intents/` 保存临时操作凭据；`git-branch-guard/operation.lock` 用于串行执行。已有 `core.hooksPath` 时安装会停止，需要先人工整合。
 
-更新守卫目录中的脚本后，已安装 hooks 使用新版本，无需重装。移动守卫后须从新路径对每个目标仓库重新执行 `install`。
+更新守卫目录中的脚本后，已安装 hooks 使用新版本。此次新增 Windows 支持改变了 hook 启动方式，从 v1.0.0 升级请重新执行 `install`。移动守卫或更换 Python 安装后，也须从新路径对每个目标仓库重新安装。
 
 ## 常见问题与恢复
 
@@ -168,6 +202,8 @@ git -C "$REPO" rev-parse --path-format=absolute --git-common-dir
 | 含基线之后的合并提交 | 阅读完整历史，保留原分支，再从最新基线新建分支并精确迁移所需提交 |
 | 已有自定义 hooksPath | 先确认现有 hook 管理方案，再人工整合，脚本不会覆盖该配置 |
 | hook 找不到 guard.py | 恢复原脚本路径，或在新位置对目标仓库重新安装 |
+| Windows 提示找不到 Python 或无法启动 hook | 确认所用 Python 可执行，再使用该 Python 重新执行 `install` |
+| Windows 提示找不到 sh.exe | 确认正在使用完整的 Git for Windows 安装；脚本会从 Git 安装位置寻找自带的 shell |
 
 本地 hooks 用于减少误操作；拥有本机写权限的人可以修改脚本或 hooks。团队协作仍应配置 GitHub 分支保护与评审。
 
@@ -187,9 +223,9 @@ git -C "$REPO" rev-parse --path-format=absolute --git-common-dir
 python3 test_guard.py
 ```
 
-测试使用临时仓库和本地 bare 远端，结束后清理，不操作现有项目。覆盖分支创建、master/main 基线、离线拒绝、提交与引用拦截、反向合并、同名推送、非快进拒绝、旧 hook 保留、已有分支接管、worktree 共用与目录限制，以及模拟 IDE 父进程链。
+测试使用临时仓库和本地 bare 远端，结束后清理，不操作现有项目。覆盖分支创建、master/main 基线、离线拒绝、提交与引用拦截、反向合并、同名推送、非快进拒绝、旧 hook 保留与参数/标准输入传递、已有分支接管、worktree 共用与目录限制，以及模拟 IDE 父进程链。新增跨进程文件锁排队、异常释放、中文及带空格/引号路径测试。
 
-仓库包含 GitHub Actions 配置，在 Ubuntu 和 macOS、Python 3.10 和 3.14 上运行同一套测试。IDE 真实界面的调用链需在对应安装环境中验证。
+仓库包含 GitHub Actions 配置，矩阵包含 Ubuntu、macOS、Windows，以及 Python 3.10 和 3.14。IDE 真实界面的调用链需在对应安装环境中验证。
 
 ## License
 
